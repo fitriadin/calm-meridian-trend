@@ -27,7 +27,12 @@ Risk guards (hard limits, independent of the signal):
 - drawdown > 4% from peak: halve targets; > 6%: flatten, halt 24h
 - per-leg cap 8% of equity, gross cap 20%, order slices <= 10%
   (venue refuses a single opening order above 25% of equity)
-- execution is sliced in two (TWAP-style, 70s apart) to soften impact
+- execution is TWAP-sliced (chunks of at most 0.8% of equity, 70s
+  apart) to soften impact; after a restart under a new commit the
+  book is re-established once — flattened and rebuilt to the fresh
+  target in five slices per leg, checkpointed after every slice so
+  a crash resumes instead of repeating — because the position sat
+  unmanaged while the bot was down and the target has moved since
 - scale targets to zero 18:00-20:00Z on 2027-01-04, flat by 20:00Z,
   ~2h before the 21:54Z deadline lock
 - every race order tagged mf1.<commit8>.<n>, crypto only
@@ -60,9 +65,11 @@ LEGS = [  # (predicted symbol, coinbase product)
 VOL_TARGET_ANN = 0.12
 GROSS_CAP = 0.20
 LEG_CAP = 0.08
-REBALANCE_SEC = 6 * 3600
-DELTA_THRESHOLD = 0.0035  # fraction of equity
+REBALANCE_SEC = 3 * 3600
+DELTA_THRESHOLD = 0.002   # fraction of equity
 SLICE_GAP_SEC = 70        # venue aggregates same-side orders per minute
+SLICE_CAP = 0.008         # max chunk per order, fraction of equity
+REESTABLISH_SLICES = 5    # slices per leg when re-establishing the book
 SCALE_FROM = datetime(2027, 1, 4, 18, 0, tzinfo=timezone.utc).timestamp()
 FLAT_BY = datetime(2027, 1, 4, 20, 0, tzinfo=timezone.utc).timestamp()
 DEADLINE = datetime(2027, 1, 4, 21, 54, tzinfo=timezone.utc).timestamp()
@@ -190,15 +197,70 @@ class Bot:
         return True
 
     def trade_to(self, symbol: str, delta: float, equity: float) -> None:
-        """Move one leg by delta dollars, in two slices 70s apart."""
+        """Move one leg by delta dollars, TWAP-sliced 70s apart."""
         if abs(delta) <= max(50.0, equity * 0.0005):
             return
-        slices = [delta / 2, delta / 2] if abs(delta) > 0.008 * equity else [delta]
-        for i, chunk in enumerate(slices):
+        cap = SLICE_CAP * equity
+        count = max(1, math.ceil(abs(delta) / cap))
+        chunk = delta / count
+        for i in range(count):
             if i:
                 time.sleep(SLICE_GAP_SEC)
             if not self.order(symbol, "buy" if chunk > 0 else "sell", abs(chunk)):
                 return
+
+    def reestablish(self, equity: float, values: dict[str, float]) -> None:
+        """Flatten the unmanaged book and rebuild it to the fresh target.
+
+        Runs once per commit: the plan (one signed chunk per slice) is
+        stored in the state file and checkpointed after every accepted
+        order, so a crash or VM restart resumes at the next slice
+        instead of re-trading finished ones. Flattening first also
+        clears any leg the signal no longer wants.
+        """
+        plan = self.state.get("reestablish_plan")
+        if not plan:
+            closes = {}
+            for sym, product in LEGS:
+                closes[sym] = self.fetch_closes(product)
+                if len(closes[sym]) < 60:
+                    raise RuntimeError(f"{product}: only {len(closes[sym])} daily closes")
+                time.sleep(0.5)
+            weights = target_weights(closes)
+            plan = []
+            for symbol, value in sorted(values.items()):
+                if abs(value) < 100:
+                    continue
+                step = -value / REESTABLISH_SLICES
+                plan += [[symbol, step]] * REESTABLISH_SLICES
+            for symbol, weight in weights.items():
+                target = weight * equity
+                if abs(target) < 250:
+                    continue
+                step = target / REESTABLISH_SLICES
+                plan += [[symbol, step]] * REESTABLISH_SLICES
+            self.state["reestablish_plan"] = plan
+            self.state["reestablish_index"] = 0
+            log("reestablish plan", chunks=len(plan),
+                weights={s: round(w, 4) for s, w in weights.items()})
+            self.save()
+        index = int(self.state.get("reestablish_index", 0))
+        while index < len(plan):
+            symbol, chunk = plan[index]
+            if not self.order(symbol, "buy" if chunk > 0 else "sell", abs(chunk)):
+                raise RuntimeError(f"reestablish slice refused: {symbol}")
+            index += 1
+            self.state["reestablish_index"] = index
+            self.save()
+            if index < len(plan):
+                time.sleep(SLICE_GAP_SEC)
+        self.state["reestablished_for"] = self.commit8
+        self.state["reestablish_plan"] = []
+        self.state["reestablish_index"] = 0
+        self.state["last_rebalance"] = time.time()
+        self.save()
+        log("reestablish done", commit8=self.commit8,
+            orders_accepted=self.state["orders_accepted"])
 
     def flatten(self, equity: float, values: dict[str, float], why: str) -> None:
         log("flatten", why=why, positions={k: round(v, 2) for k, v in values.items()})
@@ -252,6 +314,10 @@ class Bot:
             return
         if now < self.state["halt_until"]:
             self.save()
+            return
+        if self.state.get("reestablished_for") != self.commit8 \
+                and now < SCALE_FROM:
+            self.reestablish(equity, values)
             return
 
         late = now > DEADLINE - 86400

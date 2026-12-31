@@ -31,9 +31,18 @@ diversified, long/short trend book instead of leveraged direction:
   majors sat below every trend horizon, so the book opened roughly
   15% gross, about 5% of equity short per leg — no effective leverage,
   liquidation remote. Gross cap 20%, per-leg cap 8%.
-- **Execution**: rebalance at most every 6 hours, only when a leg is
-  more than 0.35% of equity from target; orders sliced in two, 70s
-  apart. Every race order tagged `mf1.<commit8>.<n>`; crypto only.
+- **Execution**: rebalance at most every 3 hours, only when a leg is
+  more than 0.2% of equity from target; orders TWAP-sliced into
+  chunks of at most 0.8% of equity, 70s apart. Every race order
+  tagged `mf1.<commit8>.<n>`; crypto only.
+- **Re-establishment**: the bot was down for about two days with the
+  book unmanaged (equity $99,403 on 2026-12-31, shorts intact, no
+  liquidation). On restart under the submitted commit it flattens
+  the stale book and rebuilds to the fresh signal target in five
+  slices per leg, checkpointing after every slice so a crash
+  resumes mid-plan. The extra turnover is roughly 31% of equity
+  once (~1.6 bps at observed fees), paid for a book that matches
+  the current signal instead of a two-day-old one.
 - **Risk guards**: daily loss beyond 1.5% flattens and halts to the
   next UTC day; drawdown beyond 4% halves targets, beyond 6% flattens
   and halts 24h; targets scale to zero 18:00–20:00Z on 2027-01-04 and
@@ -88,8 +97,12 @@ CT_API_KEY=... RACE_COMMIT8=<commit8> BOT_STATE=bot-state.json \
   python3 bot.py               # live race bot
 ```
 
-Never commit API keys. The sandbox entrypoint needs no secrets and
-no network.
+Never commit API keys. The sandbox entrypoint (`main.py`) needs no
+secrets and no network: it validates the bind receipt in
+`PREDICTED.json` (handle, signed receipt, bind order) and copies it
+byte-for-byte to `/output/PREDICTED.json`, creating the output
+directory when missing and never removing it. Local check:
+`PREDICTED_DST=/tmp/PREDICTED.json python3 main.py`.
 
 ## License
 
